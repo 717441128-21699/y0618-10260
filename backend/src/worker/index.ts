@@ -1,7 +1,6 @@
 import { judgeQueue, notifyProgress } from '../queue';
 import { judgeTestCases } from '../sandbox';
 import { updateSubmissionResult, initDb } from '../database';
-import { broadcastProgress } from '../websocket';
 import type { JudgeTask, JudgeProgressMessage, JudgeStatus, TestCaseResult } from '../types';
 
 async function processJob(job: { id: string; data: JudgeTask }): Promise<void> {
@@ -14,7 +13,6 @@ async function processJob(job: { id: string; data: JudgeTask }): Promise<void> {
     totalTestCases: task.testCases.length,
   };
   notifyProgress(startedMessage);
-  broadcastProgress(startedMessage);
 
   try {
     const judgeResult = await judgeTestCases(
@@ -34,7 +32,6 @@ async function processJob(job: { id: string; data: JudgeTask }): Promise<void> {
           result,
         };
         notifyProgress(progressMessage);
-        broadcastProgress(progressMessage);
         console.log(
           `[Worker] 提交 ${task.submissionId}: 测试用例 ${index + 1}/${task.testCases.length} - ${result.status}`
         );
@@ -64,7 +61,6 @@ async function processJob(job: { id: string; data: JudgeTask }): Promise<void> {
       },
     };
     notifyProgress(completedMessage);
-    broadcastProgress(completedMessage);
 
     console.log(`[Worker] 任务完成: ${task.submissionId} - ${finalStatus}`);
   } catch (err: any) {
@@ -99,7 +95,6 @@ async function processJob(job: { id: string; data: JudgeTask }): Promise<void> {
       },
     };
     notifyProgress(errorMessage);
-    broadcastProgress(errorMessage);
   }
 }
 

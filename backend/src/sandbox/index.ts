@@ -18,6 +18,7 @@ export interface ExecuteResult {
   errorMessage?: string;
 }
 
+const isWindows = process.platform === 'win32';
 const TEMP_DIR = path.join(os.tmpdir(), 'oj-sandbox');
 
 if (!fs.existsSync(TEMP_DIR)) {
@@ -25,17 +26,98 @@ if (!fs.existsSync(TEMP_DIR)) {
 }
 
 function makeTempDir(): string {
-  const dir = path.join(TEMP_DIR, `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const dir = path.join(
+    TEMP_DIR,
+    `run-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  );
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 function cleanupDir(dir: string): void {
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  } catch (e) {
     // ignore cleanup errors
   }
+}
+
+function killProcessTree(pid: number): void {
+  try {
+    if (isWindows) {
+      execSync(`taskkill /F /T /PID ${pid}`, { timeout: 5000, stdio: 'ignore' });
+    } else {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        process.kill(pid, 'SIGKILL');
+      }
+    }
+  } catch {
+    // ignore kill errors
+  }
+}
+
+function getProcessMemoryKB(pid: number): number {
+  try {
+    if (isWindows) {
+      const out = execSync(
+        `wmic process where ProcessId=${pid} get WorkingSetSize /value`,
+        { timeout: 1000, encoding: 'utf8' }
+      );
+      const match = out.match(/WorkingSetSize=(\d+)/);
+      if (match) {
+        return Math.round(parseInt(match[1], 10) / 1024);
+      }
+      const taskOut = execSync(
+        `tasklist /FI "PID eq ${pid}" /FO CSV /NH`,
+        { timeout: 1000, encoding: 'utf8' }
+      );
+      const fields = taskOut.split(',');
+      if (fields.length >= 5) {
+        const memStr = fields[4].replace(/"/g, '').replace(/,/g, '').replace(/\s/g, '');
+        const memKB = parseInt(memStr, 10);
+        if (!isNaN(memKB)) return memKB;
+      }
+      return 0;
+    } else {
+      const out = execSync(`ps -o rss= -p ${pid}`, {
+        timeout: 1000,
+        encoding: 'utf8',
+      });
+      const memKB = parseInt(out.trim(), 10);
+      return isNaN(memKB) ? 0 : memKB;
+    }
+  } catch {
+    return 0;
+  }
+}
+
+function getSandboxedEnv(workDir: string): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = {};
+
+  if (isWindows) {
+    safeEnv.SystemRoot = process.env.SystemRoot || 'C:\\Windows';
+    safeEnv.ComSpec = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
+    safeEnv.TEMP = workDir;
+    safeEnv.TMP = workDir;
+    safeEnv.Path = [
+      process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32') : 'C:\\Windows\\System32',
+      process.env.SystemRoot ? path.join(process.env.SystemRoot) : 'C:\\Windows',
+      process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'Wbem') : 'C:\\Windows\\System32\\Wbem',
+      process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0') : 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+    ].join(path.delimiter);
+  } else {
+    safeEnv.HOME = workDir;
+    safeEnv.PATH = '/usr/local/bin:/usr/bin:/bin';
+    safeEnv.TMPDIR = workDir;
+    safeEnv.TMP = workDir;
+  }
+
+  safeEnv.LANG = 'en_US.UTF-8';
+  safeEnv.LC_ALL = 'en_US.UTF-8';
+
+  return safeEnv;
 }
 
 function checkOutput(actual: string, expected: string): boolean {
@@ -62,113 +144,143 @@ async function executeWithLimit(
     let stderr = '';
     let finished = false;
     let timeoutId: NodeJS.Timeout | null = null;
+    let memoryMonitorId: NodeJS.Timeout | null = null;
+    let peakMemoryKB = 0;
     const startTime = Date.now();
+    let child: ChildProcess | null = null;
+
+    const finish = (result: ExecuteResult) => {
+      if (finished) return;
+      finished = true;
+
+      if (timeoutId) clearTimeout(timeoutId);
+      if (memoryMonitorId) clearInterval(memoryMonitorId);
+
+      if (child && child.pid) {
+        killProcessTree(child.pid);
+      }
+
+      setTimeout(() => resolve(result), 50);
+    };
 
     try {
-      const child: ChildProcess = spawn(command, args, {
+      child = spawn(command, args, {
         cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          PATH: process.env.PATH,
-          HOME: process.env.HOME || process.env.USERPROFILE,
-          TEMP: process.env.TEMP,
-          TMP: process.env.TMP,
-        } as any,
-      });
+        env: getSandboxedEnv(cwd),
+        detached: !isWindows,
+        windowsHide: true,
+      } as any);
+
+      const childPid = child.pid;
+
+      if (!isWindows && childPid) {
+        try {
+          process.setgid
+            ? process.setgid
+            : null;
+        } catch {
+          // ignore
+        }
+      }
+
+      memoryMonitorId = setInterval(() => {
+        if (childPid) {
+          const memKB = getProcessMemoryKB(childPid);
+          if (memKB > peakMemoryKB) {
+            peakMemoryKB = memKB;
+          }
+          const memLimitKB = options.memoryLimit * 1024;
+          if (memKB > memLimitKB && memLimitKB > 0) {
+            finish({
+              status: 'memory_limit_exceeded',
+              time: Date.now() - startTime,
+              memory: Math.round(peakMemoryKB / 1024),
+              stdout: stdout.slice(0, 1000),
+              stderr: stderr.slice(0, 1000),
+              errorMessage: `Memory Limit Exceeded (${Math.round(peakMemoryKB / 1024)}MB / ${options.memoryLimit}MB)`,
+            });
+          }
+        }
+      }, 50);
 
       timeoutId = setTimeout(() => {
-        if (!finished) {
-          finished = true;
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            try {
-              if (child.pid) process.kill(child.pid, 'SIGKILL');
-            } catch {
-              // ignore
-            }
-          }
-          resolve({
-            status: 'time_limit_exceeded',
-            time: options.timeLimit,
-            memory: 0,
-            stdout: stdout.slice(0, 1000),
-            stderr: stderr.slice(0, 1000),
-            errorMessage: 'Time Limit Exceeded',
-          });
-        }
-      }, options.timeLimit + 100);
+        finish({
+          status: 'time_limit_exceeded',
+          time: options.timeLimit,
+          memory: Math.round(peakMemoryKB / 1024),
+          stdout: stdout.slice(0, 1000),
+          stderr: stderr.slice(0, 1000),
+          errorMessage: `Time Limit Exceeded (${options.timeLimit}ms)`,
+        });
+      }, options.timeLimit + 200);
 
       if (child.stdout) {
         child.stdout.on('data', (data: Buffer) => {
           stdout += data.toString();
-          if (stdout.length > 100000) {
-            stdout = stdout.slice(0, 100000);
-          }
+          if (stdout.length > 100000) stdout = stdout.slice(0, 100000);
         });
       }
 
       if (child.stderr) {
         child.stderr.on('data', (data: Buffer) => {
           stderr += data.toString();
-          if (stderr.length > 100000) {
-            stderr = stderr.slice(0, 100000);
-          }
+          if (stderr.length > 100000) stderr = stderr.slice(0, 100000);
         });
       }
 
       child.on('error', (err: Error) => {
-        if (!finished) {
-          finished = true;
-          if (timeoutId) clearTimeout(timeoutId);
-          resolve({
-            status: 'system_error',
-            time: Date.now() - startTime,
-            memory: 0,
-            stdout: stdout.slice(0, 1000),
-            stderr: stderr.slice(0, 1000),
-            errorMessage: err.message,
-          });
-        }
+        finish({
+          status: 'system_error',
+          time: Date.now() - startTime,
+          memory: Math.round(peakMemoryKB / 1024),
+          stdout: stdout.slice(0, 1000),
+          stderr: stderr.slice(0, 1000),
+          errorMessage: err.message,
+        });
       });
 
       child.on('close', (code: number | null) => {
-        if (!finished) {
-          finished = true;
-          if (timeoutId) clearTimeout(timeoutId);
-          const elapsed = Date.now() - startTime;
+        const elapsed = Date.now() - startTime;
+        const finalMemMB = Math.round(peakMemoryKB / 1024);
 
-          let status: JudgeStatus = 'accepted';
-          let errorMessage: string | undefined;
+        let status: JudgeStatus = 'accepted';
+        let errorMessage: string | undefined;
 
-          if (code !== null && code !== 0) {
-            status = 'runtime_error';
-            errorMessage = stderr.slice(0, 500) || `Exit code: ${code}`;
-          }
-
-          if (elapsed > options.timeLimit) {
-            status = 'time_limit_exceeded';
-            errorMessage = 'Time Limit Exceeded';
-          }
-
-          resolve({
-            status,
-            time: elapsed,
-            memory: 0,
-            stdout: stdout.slice(0, 10000),
-            stderr: stderr.slice(0, 5000),
-            errorMessage,
-          });
+        if (code !== null && code !== 0) {
+          status = 'runtime_error';
+          errorMessage = stderr.slice(0, 500) || `Exit code: ${code}`;
         }
+
+        if (elapsed > options.timeLimit) {
+          status = 'time_limit_exceeded';
+          errorMessage = `Time Limit Exceeded (${elapsed}ms / ${options.timeLimit}ms)`;
+        }
+
+        finish({
+          status,
+          time: elapsed,
+          memory: finalMemMB,
+          stdout: stdout.slice(0, 10000),
+          stderr: stderr.slice(0, 5000),
+          errorMessage,
+        });
       });
 
       if (child.stdin) {
-        child.stdin.write(stdin);
-        child.stdin.end();
+        try {
+          child.stdin.write(stdin);
+        } catch {
+          // ignore
+        }
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
       }
     } catch (err: any) {
-      if (timeoutId) clearTimeout(timeoutId);
-      resolve({
+      finish({
         status: 'system_error',
         time: 0,
         memory: 0,
@@ -185,17 +297,34 @@ async function runJavaScript(code: string, input: string, options: ExecuteOption
   const codeFile = path.join(dir, 'solution.js');
   try {
     const wrappedCode = `
-const fs = require('fs');
-let _input = '';
-try { _input = fs.readFileSync(0, 'utf-8'); } catch(e) {}
-const _lines = _input.split(/\\r?\\n/);
-let _lineIdx = 0;
-function readline() { return _lines[_lineIdx++] || ''; }
+'use strict';
+const __fs = require('fs');
+const __path = require('path');
+const __workDir = process.cwd();
+
+let __input = '';
+try { __input = __fs.readFileSync(0, 'utf-8'); } catch(e) {}
+const __lines = __input.split(/\\r?\\n/);
+let __lineIdx = 0;
+
+function readline() { return __lines[__lineIdx++] || ''; }
 function print(...args) { process.stdout.write(args.join(' ') + '\\n'); }
-${code}
+
+(function() {
+  'use strict';
+  ${code}
+})();
 `;
     fs.writeFileSync(codeFile, wrappedCode, 'utf-8');
-    return await executeWithLimit('node', [codeFile], input, options, dir);
+
+    const nodeArgs = [
+      '--frozen-intrinsics',
+      '--no-deprecation',
+      '--no-warnings',
+      codeFile,
+    ];
+
+    return await executeWithLimit(process.execPath, nodeArgs, input, options, dir);
   } finally {
     cleanupDir(dir);
   }
@@ -205,9 +334,53 @@ async function runPython(code: string, input: string, options: ExecuteOptions): 
   const dir = makeTempDir();
   const codeFile = path.join(dir, 'solution.py');
   try {
-    fs.writeFileSync(codeFile, code, 'utf-8');
-    const pythonCmd = process.platform === 'win32' ? 'python' : 'python3';
-    return await executeWithLimit(pythonCmd, [codeFile], input, options, dir);
+    const safeWrapper = `
+import sys
+import os
+import re
+
+sys.stdin = open(0, 'r')
+sys.stdout = sys.__stdout__
+sys.stderr = sys.__stderr__
+
+_BANNED_PATHS = [
+    '/etc', '/root', '/home', '/opt', '/usr', '/var',
+    'C:\\\\Windows', 'C:\\\\Program Files', 'C:\\\\ProgramData',
+    os.path.dirname(os.path.dirname(os.getcwd())),
+]
+
+def _safe_path(p):
+    p = os.path.abspath(p)
+    sandbox = os.path.abspath(os.getcwd())
+    if not p.startswith(sandbox):
+        return False
+    return True
+
+_original_open = open
+def _safe_open(file, mode='r', *args, **kwargs):
+    if isinstance(file, str) and not _safe_path(file):
+        raise PermissionError(f"Access denied: {file}")
+    return _original_open(file, mode, *args, **kwargs)
+
+import builtins
+builtins.open = _safe_open
+__builtins__['open'] = _safe_open
+globals()['__builtins__'] = builtins
+
+${code}
+`;
+    fs.writeFileSync(codeFile, safeWrapper, 'utf-8');
+
+    const pythonCmd = isWindows ? 'python' : 'python3';
+    const pyArgs = [
+      '-B',
+      '-E',
+      '-S',
+      '-s',
+      codeFile,
+    ];
+
+    return await executeWithLimit(pythonCmd, pyArgs, input, options, dir);
   } finally {
     cleanupDir(dir);
   }
@@ -216,30 +389,42 @@ async function runPython(code: string, input: string, options: ExecuteOptions): 
 async function runCpp(code: string, input: string, options: ExecuteOptions): Promise<ExecuteResult> {
   const dir = makeTempDir();
   const sourceFile = path.join(dir, 'solution.cpp');
-  const outputFile = path.join(dir, process.platform === 'win32' ? 'solution.exe' : 'solution');
+  const outputFile = path.join(dir, isWindows ? 'solution.exe' : 'solution');
   try {
     fs.writeFileSync(sourceFile, code, 'utf-8');
 
-    const compileResult = await new Promise<{ success: boolean; stderr: string }>((resolve) => {
-      try {
-        execSync(`g++ -O2 -o "${outputFile}" "${sourceFile}" 2>&1`, {
-          timeout: 10000,
+    let compileStderr = '';
+    try {
+      execSync(
+        `g++ -O2 -std=c++17 -o "${outputFile}" "${sourceFile}"`,
+        {
+          timeout: 15000,
           encoding: 'utf-8',
-        });
-        resolve({ success: true, stderr: '' });
-      } catch (err: any) {
-        resolve({ success: false, stderr: err?.stdout?.toString() || err?.stderr?.toString() || err?.message || 'Compilation failed' });
-      }
-    });
-
-    if (!compileResult.success) {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          cwd: dir,
+          env: getSandboxedEnv(dir),
+        }
+      );
+    } catch (err: any) {
+      compileStderr = err?.stderr?.toString() || err?.stdout?.toString() || err?.message || 'Compilation failed';
       return {
         status: 'compile_error',
         time: 0,
         memory: 0,
         stdout: '',
-        stderr: compileResult.stderr,
-        errorMessage: compileResult.stderr.slice(0, 1000),
+        stderr: compileStderr,
+        errorMessage: compileStderr.slice(0, 1500),
+      };
+    }
+
+    if (!fs.existsSync(outputFile)) {
+      return {
+        status: 'compile_error',
+        time: 0,
+        memory: 0,
+        stdout: '',
+        stderr: 'No output binary produced',
+        errorMessage: 'No output binary produced',
       };
     }
 
@@ -254,33 +439,52 @@ async function runJava(code: string, input: string, options: ExecuteOptions): Pr
   const className = 'Main';
   const sourceFile = path.join(dir, `${className}.java`);
   try {
-    const modifiedCode = code.replace(/public\s+class\s+\w+/, `public class ${className}`);
+    const modifiedCode = code.replace(/public\s+class\s+\w+/m, `public class ${className}`);
     fs.writeFileSync(sourceFile, modifiedCode, 'utf-8');
 
-    const compileResult = await new Promise<{ success: boolean; stderr: string }>((resolve) => {
-      try {
-        execSync(`javac "${sourceFile}" 2>&1`, {
-          timeout: 10000,
-          encoding: 'utf-8',
-        });
-        resolve({ success: true, stderr: '' });
-      } catch (err: any) {
-        resolve({ success: false, stderr: err?.stdout?.toString() || err?.stderr?.toString() || err?.message || 'Compilation failed' });
-      }
-    });
-
-    if (!compileResult.success) {
+    let compileStderr = '';
+    try {
+      execSync(`javac -J-Xmx256m "${sourceFile}"`, {
+        timeout: 15000,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'ignore', 'pipe'],
+        cwd: dir,
+        env: getSandboxedEnv(dir),
+      });
+    } catch (err: any) {
+      compileStderr = err?.stderr?.toString() || err?.stdout?.toString() || err?.message || 'Compilation failed';
       return {
         status: 'compile_error',
         time: 0,
         memory: 0,
         stdout: '',
-        stderr: compileResult.stderr,
-        errorMessage: compileResult.stderr.slice(0, 1000),
+        stderr: compileStderr,
+        errorMessage: compileStderr.slice(0, 1500),
       };
     }
 
-    return await executeWithLimit('java', [className], input, options, dir);
+    const classFile = path.join(dir, `${className}.class`);
+    if (!fs.existsSync(classFile)) {
+      return {
+        status: 'compile_error',
+        time: 0,
+        memory: 0,
+        stdout: '',
+        stderr: 'No class file produced',
+        errorMessage: 'No class file produced',
+      };
+    }
+
+    const maxMem = Math.max(32, Math.min(options.memoryLimit, 512));
+    const javaArgs = [
+      `-Xmx${maxMem}m`,
+      `-Xms16m`,
+      '-XX:+DisableAttachMechanism',
+      '-Djava.security.manager',
+      className,
+    ];
+
+    return await executeWithLimit('java', javaArgs, input, options, dir);
   } finally {
     cleanupDir(dir);
   }
@@ -329,7 +533,7 @@ export async function judgeTestCases(
   const results: TestCaseResult[] = [];
   let finalStatus: JudgeStatus = 'accepted';
   let totalTime = 0;
-  let totalMemory = 0;
+  let peakMemory = 0;
   let compileError: string | undefined;
 
   for (let i = 0; i < testCases.length; i++) {
@@ -364,10 +568,10 @@ export async function judgeTestCases(
       if (status === 'compile_error') {
         compileError = execResult.errorMessage;
       }
-    }
 
-    totalTime += result.time;
-    totalMemory = Math.max(totalMemory, result.memory);
+      totalTime += result.time;
+      if (result.memory > peakMemory) peakMemory = result.memory;
+    }
 
     if (finalStatus === 'accepted' && result.status !== 'accepted') {
       finalStatus = result.status;
@@ -402,7 +606,7 @@ export async function judgeTestCases(
     testCaseResults: results,
     finalStatus,
     totalTime,
-    totalMemory,
+    totalMemory: peakMemory,
     errorMessage: compileError,
   };
 }

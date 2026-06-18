@@ -51,13 +51,10 @@ export function initWebSocket(httpServer: HTTPServer): Server {
     });
   });
 
+  console.log('[WS] WebSocket服务已启动');
   return io;
 }
 
-export function broadcastProgress(message: JudgeProgressMessage): void {
-  if (io) {
-    io.to(`submission:${message.submissionId}`).emit('judge_progress', message);
-  }
+export function getIo(): Server | null {
+  return io;
 }
-
-export { io };

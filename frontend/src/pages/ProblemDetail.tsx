@@ -258,6 +258,9 @@ export default function ProblemDetail() {
                     <span style={{ fontSize: 13, color: '#94a3b8' }}>
                       总耗时: <strong style={{ color: '#e2e8f0' }}>{totalTime}ms</strong>
                     </span>
+                    <span style={{ fontSize: 13, color: '#94a3b8' }}>
+                      峰值内存: <strong style={{ color: '#e2e8f0' }}>{totalMemory}MB</strong>
+                    </span>
                     <JudgeStatusBadge status={finalStatus} />
                   </div>
                 )}
@@ -314,7 +317,7 @@ export default function ProblemDetail() {
                       </div>
                       {result.status !== 'pending' && result.status !== 'judging' && (
                         <div style={{ fontSize: 11, color: '#64748b' }}>
-                          {result.time}ms
+                          {result.time}ms / {result.memory}MB
                         </div>
                       )}
                       {result.status === 'wrong_answer' && result.actualOutput !== undefined && (

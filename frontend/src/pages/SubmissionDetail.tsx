@@ -82,6 +82,10 @@ export default function SubmissionDetail() {
             <div style={{ fontWeight: 500 }}>{submission.totalTime} ms</div>
           </div>
           <div>
+            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>峰值内存</div>
+            <div style={{ fontWeight: 500 }}>{submission.totalMemory} MB</div>
+          </div>
+          <div>
             <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>提交时间</div>
             <div style={{ fontWeight: 500, fontSize: 14 }}>{formatDate(submission.createdAt)}</div>
           </div>
@@ -142,6 +146,8 @@ export default function SubmissionDetail() {
               </div>
               <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 4 }}>
                 耗时: <strong style={{ color: '#e2e8f0' }}>{result.time}ms</strong>
+                &nbsp;|&nbsp;
+                内存: <strong style={{ color: '#e2e8f0' }}>{result.memory}MB</strong>
               </div>
               {result.status === 'wrong_answer' && result.actualOutput !== undefined && (
                 <div style={{ marginTop: 8 }}>

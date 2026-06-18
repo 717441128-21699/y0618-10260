@@ -1,7 +1,9 @@
 import Queue from 'bull';
+import Redis from 'ioredis';
 import type { JudgeTask, JudgeProgressMessage } from '../types';
 
 const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
+const PROGRESS_CHANNEL = 'oj:judge_progress';
 
 export const judgeQueue = new Queue<JudgeTask>('judge', REDIS_URL, {
   defaultJobOptions: {
@@ -10,6 +12,9 @@ export const judgeQueue = new Queue<JudgeTask>('judge', REDIS_URL, {
     removeOnFail: false,
   },
 });
+
+const pubClient = new Redis(REDIS_URL);
+const subClient = new Redis(REDIS_URL);
 
 type ProgressCallback = (message: JudgeProgressMessage) => void;
 
@@ -26,16 +31,43 @@ export function removeProgressListener(submissionId: string, callback: ProgressC
   progressCallbacks.get(submissionId)?.delete(callback);
 }
 
-export function notifyProgress(message: JudgeProgressMessage): void {
+function notifyLocalListeners(message: JudgeProgressMessage): void {
   const callbacks = progressCallbacks.get(message.submissionId);
   if (callbacks) {
     for (const cb of callbacks) {
       try {
         cb(message);
       } catch (err) {
-        console.error('Progress callback error:', err);
+        console.error('[Progress] Local callback error:', err);
       }
     }
+  }
+}
+
+subClient.on('message', (channel: string, messageStr: string) => {
+  if (channel !== PROGRESS_CHANNEL) return;
+  try {
+    const message: JudgeProgressMessage = JSON.parse(messageStr);
+    notifyLocalListeners(message);
+  } catch (err) {
+    console.error('[Progress] Failed to parse message:', err);
+  }
+});
+
+subClient.subscribe(PROGRESS_CHANNEL, (err) => {
+  if (err) {
+    console.error('[Progress] Failed to subscribe Redis channel:', err);
+  } else {
+    console.log(`[Progress] Subscribed to Redis channel: ${PROGRESS_CHANNEL}`);
+  }
+});
+
+export function notifyProgress(message: JudgeProgressMessage): void {
+  notifyLocalListeners(message);
+  try {
+    pubClient.publish(PROGRESS_CHANNEL, JSON.stringify(message));
+  } catch (err) {
+    console.error('[Progress] Failed to publish to Redis:', err);
   }
 }
 
