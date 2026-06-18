@@ -1,0 +1,18 @@
+{
+  "name": "online-judge-platform",
+  "version": "1.0.0",
+  "description": "在线代码评测平台",
+  "private": true,
+  "scripts": {
+    "install:all": "npm install --prefix backend && npm install --prefix frontend",
+    "dev:backend": "npm run dev --prefix backend",
+    "dev:frontend": "npm run dev --prefix frontend",
+    "dev:worker": "npm run worker --prefix backend",
+    "start:backend": "npm start --prefix backend",
+    "start:worker": "npm run worker --prefix backend",
+    "build:frontend": "npm run build --prefix frontend",
+    "seed": "npm run seed --prefix backend"
+  },
+  "keywords": ["online-judge", "code-evaluator", "programming"],
+  "license": "MIT"
+}

@@ -1,0 +1,53 @@
+node_modules/
+dist/
+build/
+*.log
+.env
+.env.local
+.env.*.local
+.DS_Store
+Thumbs.db
+
+# Database
+backend/data/*.db
+backend/data/*.db-journal
+backend/data/*.db-wal
+backend/data/*.db-shm
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+*.exe
+*.out
+
+# >>> auto_trae 大文件兜底忽略（自动追加，勿删）>>>
+release/
+releases/
+dist_electron/
+dist-electron/
+app-builds/
+src-tauri/target/
+node_modules/
+*.asar
+*.dmg
+*.pkg
+*.msi
+*.msix
+*.appx
+*.AppImage
+*.deb
+*.rpm
+*.snap
+*.blockmap
+*.exe
+*.dll
+*.dylib
+*.node
+*.zip
+*.7z
+*.iso
+# <<< auto_trae 大文件兜底忽略 <<<
