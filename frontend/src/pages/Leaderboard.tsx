@@ -54,7 +54,8 @@ export default function Leaderboard() {
               <th style={{ ...styles.th, width: 80 }}>排名</th>
               <th style={styles.th}>用户</th>
               <th style={{ ...styles.th, width: 100 }}>通过题数</th>
-              <th style={{ ...styles.th, width: 120 }}>总用时</th>
+              <th style={{ ...styles.th, width: 110 }}>总用时</th>
+              <th style={{ ...styles.th, width: 110 }}>总内存</th>
               {problems.map((p) => (
                 <th style={{ ...styles.th, fontSize: 11, maxWidth: 100 }} key={p.id} title={p.title}>
                   <div style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -68,7 +69,7 @@ export default function Leaderboard() {
             {entries.length === 0 ? (
               <tr>
                 <td
-                  colSpan={4 + problems.length}
+                  colSpan={5 + problems.length}
                   style={{ padding: 40, textAlign: 'center', color: '#64748b' }}
                 >
                   暂无数据
@@ -76,7 +77,7 @@ export default function Leaderboard() {
               </tr>
             ) : (
               entries.map((entry, idx) => {
-                const solvedMap = new Map(entry.submissions.map((s) => [s.problemId, s.time]));
+                const solvedMap = new Map(entry.submissions.map((s) => [s.problemId, { time: s.time, memory: s.memory }]));
                 return (
                   <tr key={entry.userId} style={styles.tr}>
                     <td style={styles.td}>
@@ -105,24 +106,31 @@ export default function Leaderboard() {
                       </span>
                     </td>
                     <td style={styles.td}>{formatTime(entry.totalTime)}</td>
+                    <td style={styles.td}>{entry.totalMemory}MB</td>
                     {problems.map((p) => {
-                      const time = solvedMap.get(p.id);
+                      const solved = solvedMap.get(p.id);
                       return (
                         <td key={p.id} style={{ ...styles.td, textAlign: 'center' }}>
-                          {time !== undefined ? (
-                            <span
-                              style={{
-                                display: 'inline-block',
-                                padding: '2px 8px',
-                                borderRadius: 4,
-                                background: 'rgba(34, 197, 94, 0.15)',
-                                color: '#4ade80',
-                                fontSize: 12,
-                                fontWeight: 600,
-                              }}
-                            >
-                              {time}ms
-                            </span>
+                          {solved !== undefined ? (
+                            <div>
+                              <div
+                                style={{
+                                  display: 'inline-block',
+                                  padding: '2px 8px',
+                                  borderRadius: 4,
+                                  background: 'rgba(34, 197, 94, 0.15)',
+                                  color: '#4ade80',
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  marginBottom: 2,
+                                }}
+                              >
+                                {solved.time}ms
+                              </div>
+                              <div style={{ fontSize: 10, color: '#64748b' }}>
+                                {solved.memory}MB
+                              </div>
+                            </div>
                           ) : (
                             <span style={{ color: '#475569', fontSize: 12 }}>—</span>
                           )}

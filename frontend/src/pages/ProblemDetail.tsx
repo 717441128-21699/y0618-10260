@@ -106,7 +106,37 @@ export default function ProblemDetail() {
   useEffect(() => {
     if (!currentSubmissionId) return;
     const unsubscribe = subscribeSubmission(currentSubmissionId, handleProgress);
-    return unsubscribe;
+
+    const checkSubmission = async () => {
+      try {
+        const sub = await submissionApi.getById(currentSubmissionId);
+        if (sub.status !== 'pending' && sub.status !== 'judging') {
+          setJudging(false);
+          setTestCaseResults(sub.testCaseResults);
+          setFinalStatus(sub.status);
+          setTotalTime(sub.totalTime);
+          setTotalMemory(sub.totalMemory);
+          setErrorMessage(sub.errorMessage);
+          setCurrentTestCase(sub.testCaseResults.length);
+        } else {
+          setJudging(true);
+          if (sub.testCaseResults && sub.testCaseResults.length > 0) {
+            setTestCaseResults(sub.testCaseResults);
+            setCurrentTestCase(sub.testCaseResults.length);
+          }
+        }
+      } catch (e) {
+        console.error('Check submission error:', e);
+      }
+    };
+
+    checkSubmission();
+    const timer = setInterval(checkSubmission, 2000);
+
+    return () => {
+      unsubscribe();
+      clearInterval(timer);
+    };
   }, [currentSubmissionId, handleProgress]);
 
   const loadProblem = async () => {

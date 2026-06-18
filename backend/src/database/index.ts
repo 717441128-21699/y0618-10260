@@ -309,12 +309,13 @@ export interface LeaderboardEntry {
   username: string;
   solvedCount: number;
   totalTime: number;
-  submissions: { problemId: string; time: number }[];
+  totalMemory: number;
+  submissions: { problemId: string; time: number; memory: number }[];
 }
 
 export function getLeaderboard(): LeaderboardEntry[] {
   const rows = query(
-    `SELECT DISTINCT s.user_id, s.username, s.problem_id, s.total_time
+    `SELECT DISTINCT s.user_id, s.username, s.problem_id, s.total_time, s.total_memory
      FROM submissions s
      INNER JOIN (
        SELECT user_id, problem_id, MIN(total_time) as best_time
@@ -334,13 +335,15 @@ export function getLeaderboard(): LeaderboardEntry[] {
         username: row.username,
         solvedCount: 0,
         totalTime: 0,
+        totalMemory: 0,
         submissions: [],
       });
     }
     const entry = userMap.get(row.user_id)!;
     entry.solvedCount++;
     entry.totalTime += row.total_time;
-    entry.submissions.push({ problemId: row.problem_id, time: row.total_time });
+    entry.totalMemory += row.total_memory;
+    entry.submissions.push({ problemId: row.problem_id, time: row.total_time, memory: row.total_memory });
   }
 
   return Array.from(userMap.values()).sort((a, b) => {

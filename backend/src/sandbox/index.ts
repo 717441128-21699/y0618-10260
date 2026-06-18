@@ -296,26 +296,87 @@ async function runJavaScript(code: string, input: string, options: ExecuteOption
   const dir = makeTempDir();
   const codeFile = path.join(dir, 'solution.js');
   try {
-    const wrappedCode = `
-'use strict';
-const __fs = require('fs');
-const __path = require('path');
-const __workDir = process.cwd();
+    const runnerCode = `
+const vm = require('vm');
+const fs = require('fs');
 
-let __input = '';
-try { __input = __fs.readFileSync(0, 'utf-8'); } catch(e) {}
-const __lines = __input.split(/\\r?\\n/);
-let __lineIdx = 0;
+let inputData = '';
+try {
+  inputData = fs.readFileSync(0, 'utf-8');
+} catch(e) {}
+const lines = inputData.split(/\\r?\\n/);
+let lineIdx = 0;
 
-function readline() { return __lines[__lineIdx++] || ''; }
-function print(...args) { process.stdout.write(args.join(' ') + '\\n'); }
+const sandbox = {
+  Math,
+  Date,
+  JSON,
+  parseInt,
+  parseFloat,
+  isNaN,
+  isFinite,
+  decodeURI,
+  decodeURIComponent,
+  encodeURI,
+  encodeURIComponent,
+  escape,
+  unescape,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  RegExp,
+  Error,
+  TypeError,
+  RangeError,
+  SyntaxError,
+  ReferenceError,
+  Map,
+  Set,
+  WeakMap,
+  WeakSet,
+  Promise,
+  Proxy,
+  Reflect,
+  Symbol,
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+  DataView,
+  ArrayBuffer,
+  SharedArrayBuffer,
+  Atomics,
+  BigInt,
+  BigInt64Array,
+  BigUint64Array,
+  console,
+  readline: function() { return lines[lineIdx++] || ''; },
+  print: function(...args) { process.stdout.write(args.join(' ') + '\\n'); },
+  puts: function(s) { process.stdout.write(String(s)); },
+};
 
-(function() {
-  'use strict';
-  ${code}
-})();
+try {
+  const userCode = \`
+"use strict";
+${code.replace(/\`/g, '\\\\\`')}
+\`;
+  vm.runInNewContext(userCode, sandbox, {
+    timeout: Math.min(${options.timeLimit} + 500, 30000),
+    displayErrors: true,
+  });
+} catch(e) {
+  process.stderr.write(e.message || String(e));
+  process.exit(1);
+}
 `;
-    fs.writeFileSync(codeFile, wrappedCode, 'utf-8');
+    fs.writeFileSync(codeFile, runnerCode, 'utf-8');
 
     const nodeArgs = [
       '--frozen-intrinsics',
@@ -337,35 +398,80 @@ async function runPython(code: string, input: string, options: ExecuteOptions): 
     const safeWrapper = `
 import sys
 import os
-import re
 
-sys.stdin = open(0, 'r')
-sys.stdout = sys.__stdout__
-sys.stderr = sys.__stderr__
+_SANDBOX_DIR = os.path.abspath(os.getcwd())
 
-_BANNED_PATHS = [
-    '/etc', '/root', '/home', '/opt', '/usr', '/var',
-    'C:\\\\Windows', 'C:\\\\Program Files', 'C:\\\\ProgramData',
-    os.path.dirname(os.path.dirname(os.getcwd())),
-]
+_BANNED_MODULES = {
+    'subprocess', 'multiprocessing', 'os.system', 'os.popen',
+    'ctypes', 'cffi', 'socket', 'socketserver',
+    'http.client', 'http.server', 'urllib', 'urllib2', 'urllib3', 'requests',
+    'ftplib', 'telnetlib', 'smtplib', 'poplib', 'imaplib',
+    'shutil', 'pathlib',
+}
 
-def _safe_path(p):
-    p = os.path.abspath(p)
-    sandbox = os.path.abspath(os.getcwd())
-    if not p.startswith(sandbox):
+_BANNED_ATTRS = {
+    'system', 'popen', 'spawnl', 'spawnle', 'spawnlp', 'spawnlpe',
+    'spawnv', 'spawnve', 'spawnvp', 'spawnvpe', 'execv', 'execve',
+    'execvp', 'execvpe', 'execl', 'execle', 'execlp', 'execlpe',
+    'startfile', 'remove', 'rmdir', 'unlink', 'mkdir', 'makedirs',
+    'chmod', 'chown', 'chroot', 'setuid', 'setgid', 'seteuid', 'setegid',
+    'kill', 'killpg', 'abort',
+    'open', 'popen2', 'popen3', 'popen4',
+    'sys', 'modules', 'path',
+}
+
+_original_builtin_open = open
+
+def _safe_path(filepath):
+    try:
+        abs_path = os.path.abspath(str(filepath))
+        if not abs_path.startswith(_SANDBOX_DIR):
+            return False
+        return True
+    except:
         return False
-    return True
 
-_original_open = open
 def _safe_open(file, mode='r', *args, **kwargs):
-    if isinstance(file, str) and not _safe_path(file):
-        raise PermissionError(f"Access denied: {file}")
-    return _original_open(file, mode, *args, **kwargs)
+    if isinstance(file, str):
+        if not _safe_path(file):
+            raise PermissionError("Access denied: " + str(file))
+    elif isinstance(file, int):
+        pass
+    return _original_builtin_open(file, mode, *args, **kwargs)
 
 import builtins
 builtins.open = _safe_open
-__builtins__['open'] = _safe_open
-globals()['__builtins__'] = builtins
+
+_original_import = __builtins__['__import__'] if isinstance(__builtins__, dict) else __builtins__.__import__
+
+def _safe_import(name, *args, **kwargs):
+    base_name = name.split('.')[0]
+    if base_name in _BANNED_MODULES:
+        raise ImportError("Module '" + name + "' is not allowed in sandbox")
+    mod = _original_import(name, *args, **kwargs)
+    if base_name == 'os':
+        for attr in list(dir(mod)):
+            if attr in _BANNED_ATTRS:
+                try:
+                    delattr(mod, attr)
+                except:
+                    try:
+                        setattr(mod, attr, None)
+                    except:
+                        pass
+    return mod
+
+try:
+    if isinstance(__builtins__, dict):
+        __builtins__['__import__'] = _safe_import
+        __builtins__['open'] = _safe_open
+    else:
+        __builtins__.__import__ = _safe_import
+        __builtins__.open = _safe_open
+except:
+    pass
+
+builtins.__import__ = _safe_import
 
 ${code}
 `;
@@ -375,7 +481,6 @@ ${code}
     const pyArgs = [
       '-B',
       '-E',
-      '-S',
       '-s',
       codeFile,
     ];

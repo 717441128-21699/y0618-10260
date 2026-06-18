@@ -56,7 +56,8 @@ export interface LeaderboardEntry {
   username: string;
   solvedCount: number;
   totalTime: number;
-  submissions: { problemId: string; time: number }[];
+  totalMemory: number;
+  submissions: { problemId: string; time: number; memory: number }[];
 }
 
 export interface JudgeProgressMessage {
