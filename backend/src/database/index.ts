@@ -314,48 +314,72 @@ export interface LeaderboardEntry {
 }
 
 export function getLeaderboard(): LeaderboardEntry[] {
-  const rows = query(
-    `SELECT s.user_id, s.username, s.problem_id, s.total_time, s.total_memory
-     FROM submissions s
-     INNER JOIN (
-       SELECT sub.user_id, sub.problem_id, MIN(sub.created_at) as earliest_time
-       FROM submissions sub
-       INNER JOIN (
-         SELECT user_id, problem_id, MIN(total_time) as best_time
-         FROM submissions
-         WHERE status = 'accepted'
-         GROUP BY user_id, problem_id
-       ) best_times 
-         ON sub.user_id = best_times.user_id 
-        AND sub.problem_id = best_times.problem_id 
-        AND sub.total_time = best_times.best_time
-       WHERE sub.status = 'accepted'
-       GROUP BY sub.user_id, sub.problem_id
-     ) unique_best 
-       ON s.user_id = unique_best.user_id 
-      AND s.problem_id = unique_best.problem_id 
-      AND s.created_at = unique_best.earliest_time
-     WHERE s.status = 'accepted'
-     ORDER BY s.user_id, s.problem_id`
+  const bestTimesRows = query(
+    `SELECT user_id, problem_id, MIN(total_time) as best_time
+     FROM submissions
+     WHERE status = 'accepted'
+     GROUP BY user_id, problem_id`
   );
 
-  const userMap = new Map<string, LeaderboardEntry>();
-  for (const row of rows as any[]) {
-    if (!userMap.has(row.user_id)) {
-      userMap.set(row.user_id, {
-        userId: row.user_id,
+  const bestTimesMap = new Map<string, number>();
+  for (const row of bestTimesRows as any[]) {
+    bestTimesMap.set(`${row.user_id}|${row.problem_id}`, row.best_time);
+  }
+
+  const acceptedRows = query(
+    `SELECT id, user_id, username, problem_id, total_time, total_memory, created_at
+     FROM submissions
+     WHERE status = 'accepted'
+     ORDER BY created_at ASC`
+  );
+
+  type SelectedSubmission = {
+    id: string;
+    user_id: string;
+    username: string;
+    problem_id: string;
+    total_time: number;
+    total_memory: number;
+    created_at: number;
+  };
+
+  const selectedSubmissions = new Map<string, SelectedSubmission>();
+  for (const row of acceptedRows as any[]) {
+    const key = `${row.user_id}|${row.problem_id}`;
+    const bestTime = bestTimesMap.get(key);
+    if (bestTime === undefined || row.total_time !== bestTime) continue;
+
+    const existing = selectedSubmissions.get(key);
+    if (!existing || row.created_at < existing.created_at) {
+      selectedSubmissions.set(key, {
+        id: row.id,
+        user_id: row.user_id,
         username: row.username,
+        problem_id: row.problem_id,
+        total_time: row.total_time,
+        total_memory: row.total_memory,
+        created_at: row.created_at,
+      });
+    }
+  }
+
+  const userMap = new Map<string, LeaderboardEntry>();
+  for (const sub of selectedSubmissions.values()) {
+    if (!userMap.has(sub.user_id)) {
+      userMap.set(sub.user_id, {
+        userId: sub.user_id,
+        username: sub.username,
         solvedCount: 0,
         totalTime: 0,
         totalMemory: 0,
         submissions: [],
       });
     }
-    const entry = userMap.get(row.user_id)!;
+    const entry = userMap.get(sub.user_id)!;
     entry.solvedCount++;
-    entry.totalTime += row.total_time;
-    entry.totalMemory += row.total_memory;
-    entry.submissions.push({ problemId: row.problem_id, time: row.total_time, memory: row.total_memory });
+    entry.totalTime += sub.total_time;
+    entry.totalMemory += sub.total_memory;
+    entry.submissions.push({ problemId: sub.problem_id, time: sub.total_time, memory: sub.total_memory });
   }
 
   return Array.from(userMap.values()).sort((a, b) => {

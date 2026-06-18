@@ -376,8 +376,26 @@ function readline() { return lines[lineIdx++] || ''; }
 function print(...args) { process.stdout.write(args.join(' ') + '\\n'); }
 function puts(s) { process.stdout.write(String(s)); }
 
-const SafeMath = Object.freeze({ ...Math });
-const SafeJSON = Object.freeze({ parse: JSON.parse, stringify: JSON.stringify });
+function copyMethods(source) {
+  const result = {};
+  const names = Object.getOwnPropertyNames(source);
+  for (const name of names) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(source, name);
+      if (desc && (desc.value !== undefined || desc.get || desc.set)) {
+        Object.defineProperty(result, name, desc);
+      }
+    } catch(e) {}
+  }
+  return result;
+}
+
+const SafeMath = copyMethods(Math);
+Object.freeze(SafeMath);
+
+const SafeJSON = { parse: JSON.parse.bind(JSON), stringify: JSON.stringify.bind(JSON) };
+Object.freeze(SafeJSON);
+
 const SafeDate = Date;
 const SafeArray = Array;
 const SafeObject = Object;
@@ -421,7 +439,7 @@ const SafeencodeURIComponent = encodeURIComponent;
 const SafeInfinity = Infinity;
 const SafeNaN = NaN;
 const Safeundefined = undefined;
-const SafeReflect = { ...Reflect };
+const SafeReflect = copyMethods(Reflect);
 Object.freeze(SafeReflect);
 
 const sandbox = Object.create(null);
@@ -483,42 +501,12 @@ sandbox.console = Object.freeze({
 
 const SECURITY_ERR = 'SecurityError: access denied';
 
-function wrapConstructor(ctor, name) {
-  return new Proxy(ctor, {
-    construct(target, args, newTarget) {
-      if (newTarget !== ctor) {
-        throw new Error(SECURITY_ERR + ': invalid constructor for ' + name);
-      }
-      return Reflect.construct(target, args, target);
-    },
-    get(target, prop, receiver) {
-      if (prop === 'constructor') return wrapConstructor;
-      if (prop === 'prototype') return target.prototype;
-      if (prop === 'name') return name;
-      if (prop === 'length') return target.length;
-      const v = Reflect.get(target, prop, target);
-      if (typeof v === 'function') return v.bind(target);
-      return v;
-    },
-    setPrototypeOf() { throw new Error(SECURITY_ERR); },
-    defineProperty() { throw new Error(SECURITY_ERR); },
-    deleteProperty() { throw new Error(SECURITY_ERR); },
-    set() { throw new Error(SECURITY_ERR); },
-  });
-}
-
 try {
   const originalCode = \`
 "use strict";
-delete Object.prototype.constructor;
-delete Function.prototype.constructor;
 (function() {
-  with (sandbox) {
-    (function() {
-      "use strict";
-      ${escapeCode(code)}
-    }).call(Object.create(null));
-  }
+  "use strict";
+  ${escapeCode(code)}
 }).call(Object.create(null));
 \`;
 
@@ -567,17 +555,24 @@ async function runPython(code: string, input: string, options: ExecuteOptions): 
 import sys
 import os
 import builtins
+import io
 
 _SANDBOX_DIR = os.path.abspath(os.getcwd())
 
+_original_stdin = sys.stdin
+_original_stdout = sys.stdout
+_original_stderr = sys.stderr
+
 for _mod in list(sys.modules.keys()):
-    if _mod.startswith('os.path') or _mod in ('site', 'sitecustomize', 'usercustomize'):
+    if _mod in ('site', 'sitecustomize', 'usercustomize'):
         try:
             del sys.modules[_mod]
         except:
             pass
 
 _original_builtin_open = builtins.open
+_original_fdopen = io.open if hasattr(io, 'open') else None
+_original_io_open = io.open
 _original_import = builtins.__import__
 
 def _safe_path(filepath):
@@ -598,13 +593,24 @@ def _safe_open(file, mode='r', *args, **kwargs):
             raise PermissionError("Security: Access denied outside sandbox: " + str(file))
     elif isinstance(file, int):
         if file not in (0, 1, 2):
-            raise PermissionError("Security: Invalid file descriptor")
+            raise PermissionError("Security: Invalid file descriptor: " + str(file))
     else:
         raise PermissionError("Security: Invalid file argument")
     if 'w' in str(mode) or 'a' in str(mode) or 'x' in str(mode) or '+' in str(mode):
         if isinstance(file, str) and not _safe_path(file):
-            raise PermissionError("Security: Write access denied")
+            raise PermissionError("Security: Write access denied: " + str(file))
     return _original_builtin_open(file, mode, *args, **kwargs)
+
+def _safe_io_open(file, mode='r', *args, **kwargs):
+    if isinstance(file, str):
+        if not _safe_path(file):
+            raise PermissionError("Security: io.open access denied outside sandbox: " + str(file))
+    elif isinstance(file, int):
+        if file not in (0, 1, 2):
+            raise PermissionError("Security: io.open invalid file descriptor")
+    return _original_io_open(file, mode, *args, **kwargs)
+
+io.open = _safe_io_open
 
 _BANNED_MODULES = frozenset([
     'subprocess', 'multiprocessing', 'concurrent',
@@ -629,7 +635,7 @@ _BANNED_MODULES = frozenset([
     'win32process', 'win32job', 'win32file', 'win32pipe',
     'os2', 'riscos', 'riscos_environ',
     'pwd', 'spwd', 'grp',
-    'resource', 'fcntl', 'pty', 'termios', 'tty', 'ptyprocess', 'pty',
+    'resource', 'fcntl', 'pty', 'termios', 'tty', 'ptyprocess',
     'aifc', 'sunau', 'wave', 'audioop',
     'curses', 'readline', 'rlcompleter',
     'pyexpat', 'xml.parsers.expat',
@@ -646,7 +652,7 @@ _DANGEROUS_OS_ATTRS = frozenset([
     'chmod', 'chown', 'chroot', 'chdir', 'fchdir',
     'setuid', 'setgid', 'seteuid', 'setegid', 'setgroups',
     'kill', 'killpg', 'abort', 'raise', 'signal',
-    'open', 'popen2', 'popen3', 'popen4', 'closerange', 'dup', 'dup2',
+    'open', 'fdopen', 'popen2', 'popen3', 'popen4', 'closerange', 'dup', 'dup2',
     'pipe', 'pipe2',
     'fork', 'forkpty', 'posix_spawn', 'posix_spawnp',
     'wait', 'waitpid', 'wait3', 'wait4', 'waitid',
@@ -666,14 +672,17 @@ _DANGEROUS_OS_ATTRS = frozenset([
     'O_TEXT', 'O_TRUNC', 'O_WRONLY',
     'sep', 'pathsep', 'linesep', 'altsep', 'defpath', 'devnull',
     'curdir', 'pardir', 'extsep',
+    'access', 'stat', 'lstat', 'fstat',
+    'listdir', 'scandir', 'walk',
+    'rename', 'truncate', 'ftruncate',
+    'umask',
 ])
 
 _DANGEROUS_SYS_ATTRS = frozenset([
     'exit', 'quit', 'abort',
-    'modules', 'path', 'path_hooks', 'path_importer_cache',
+    'modules', 'path_hooks', 'path_importer_cache',
     'meta_path', 'implementation',
     'setrecursionlimit', 'setprofile', 'settrace',
-    'stdout', 'stdin', 'stderr',
     '__stdout__', '__stdin__', '__stderr__',
     '_getframe', '_current_frames',
     'excepthook', 'unraisablehook', 'audit', 'addaudithook',
@@ -684,7 +693,6 @@ _DANGEROUS_SYS_ATTRS = frozenset([
 _DANGEROUS_BUILTINS = frozenset([
     'eval', 'exec', 'compile',
     'open', '__import__',
-    'globals', 'locals', 'vars', 'dir',
     'breakpoint',
     'memoryview',
 ])
@@ -761,6 +769,56 @@ async function runCpp(code: string, input: string, options: ExecuteOptions): Pro
   const sourceFile = path.join(dir, 'solution.cpp');
   const outputFile = path.join(dir, isWindows ? 'solution.exe' : 'solution');
   try {
+    const forbiddenPatterns = [
+      /system\s*\(/,
+      /popen\s*\(/,
+      /execl\s*\(/,
+      /execlp\s*\(/,
+      /execv\s*\(/,
+      /execvp\s*\(/,
+      /execve\s*\(/,
+      /execvpe\s*\(/,
+      /fork\s*\(/,
+      /vfork\s*\(/,
+      /clone\s*\(/,
+      /CreateProcess\s*\(/,
+      /ShellExecute\s*\(/,
+      /WinExec\s*\(/,
+      /\bloadlibrary\s*\(/i,
+      /GetModuleHandle\s*\(/,
+      /GetProcAddress\s*\(/,
+    ];
+
+    for (const pattern of forbiddenPatterns) {
+      if (pattern.test(code)) {
+        return {
+          status: 'runtime_error',
+          time: 0,
+          memory: 0,
+          stdout: '',
+          stderr: 'Security: forbidden function call detected',
+          errorMessage: 'Security: Forbidden function call detected in source code. system/popen/exec/fork/CreateProcess etc. are not allowed.',
+        };
+      }
+    }
+
+    const absolutePathPatterns = [
+      /[A-Za-z]:[\\\\\/][^'"\\n]*/i,
+      /\/(?:etc|root|home|var|usr|opt|tmp|proc|sys|dev|boot|srv)\//i,
+    ];
+    for (const pattern of absolutePathPatterns) {
+      if (pattern.test(code)) {
+        return {
+          status: 'runtime_error',
+          time: 0,
+          memory: 0,
+          stdout: '',
+          stderr: 'Security: absolute path access detected',
+          errorMessage: 'Security: Absolute path access detected in source code. Only relative paths within sandbox are allowed.',
+        };
+      }
+    }
+
     fs.writeFileSync(sourceFile, code, 'utf-8');
 
     let compileStderr = '';
@@ -798,18 +856,14 @@ async function runCpp(code: string, input: string, options: ExecuteOptions): Pro
       };
     }
 
-    const runnerFile = path.join(dir, isWindows ? 'runner.bat' : 'runner.sh');
     if (isWindows) {
-      const batContent =
-`@echo off
-setlocal
-for %%D in (${BLACKLIST_ROOTS.join(' ')}) do (
-  echo Checking %%D
-)
-endlocal
-"${outputFile}"
-`;
-      fs.writeFileSync(runnerFile, batContent, 'utf-8');
+      try {
+        execSync(`icacls "${dir}" /deny "Everyone:(OI)(CI)W" /inheritance:r /grant:r "Everyone:(OI)(CI)RX" "${process.env.USERNAME || 'Everyone'}:(OI)(CI)F"`, {
+          timeout: 3000,
+          stdio: 'ignore',
+        });
+      } catch {
+      }
     }
 
     return await executeWithLimit(outputFile, [], input, options, dir);
