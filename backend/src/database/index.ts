@@ -315,14 +315,26 @@ export interface LeaderboardEntry {
 
 export function getLeaderboard(): LeaderboardEntry[] {
   const rows = query(
-    `SELECT DISTINCT s.user_id, s.username, s.problem_id, s.total_time, s.total_memory
+    `SELECT s.user_id, s.username, s.problem_id, s.total_time, s.total_memory
      FROM submissions s
      INNER JOIN (
-       SELECT user_id, problem_id, MIN(total_time) as best_time
-       FROM submissions
-       WHERE status = 'accepted'
-       GROUP BY user_id, problem_id
-     ) best ON s.user_id = best.user_id AND s.problem_id = best.problem_id AND s.total_time = best.best_time
+       SELECT sub.user_id, sub.problem_id, MIN(sub.created_at) as earliest_time
+       FROM submissions sub
+       INNER JOIN (
+         SELECT user_id, problem_id, MIN(total_time) as best_time
+         FROM submissions
+         WHERE status = 'accepted'
+         GROUP BY user_id, problem_id
+       ) best_times 
+         ON sub.user_id = best_times.user_id 
+        AND sub.problem_id = best_times.problem_id 
+        AND sub.total_time = best_times.best_time
+       WHERE sub.status = 'accepted'
+       GROUP BY sub.user_id, sub.problem_id
+     ) unique_best 
+       ON s.user_id = unique_best.user_id 
+      AND s.problem_id = unique_best.problem_id 
+      AND s.created_at = unique_best.earliest_time
      WHERE s.status = 'accepted'
      ORDER BY s.user_id, s.problem_id`
   );

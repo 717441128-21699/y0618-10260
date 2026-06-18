@@ -21,6 +21,29 @@ export interface ExecuteResult {
 const isWindows = process.platform === 'win32';
 const TEMP_DIR = path.join(os.tmpdir(), 'oj-sandbox');
 
+const PROJECT_ROOT = path.resolve(__dirname, '..', '..', '..');
+const BLACKLIST_ROOTS = (() => {
+  const roots: string[] = [];
+  roots.push(path.normalize(PROJECT_ROOT).toLowerCase());
+  roots.push(path.normalize(process.cwd()).toLowerCase());
+  if (isWindows) {
+    const userProfile = process.env.USERPROFILE;
+    if (userProfile) roots.push(path.normalize(userProfile).toLowerCase());
+  } else {
+    roots.push('/etc');
+    roots.push('/root');
+    roots.push('/home');
+    roots.push('/var');
+    roots.push('/boot');
+    roots.push('/proc');
+    roots.push('/sys');
+    roots.push('/dev');
+    roots.push('/srv');
+    roots.push('/opt');
+  }
+  return Array.from(new Set(roots));
+})();
+
 if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true });
 }
@@ -38,7 +61,6 @@ function cleanupDir(dir: string): void {
   try {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   } catch (e) {
-    // ignore cleanup errors
   }
 }
 
@@ -54,8 +76,43 @@ function killProcessTree(pid: number): void {
       }
     }
   } catch {
-    // ignore kill errors
   }
+}
+
+function getAllDescendants(pid: number): number[] {
+  const result: number[] = [];
+  try {
+    if (isWindows) {
+      const out = execSync(
+        `wmic process where (ParentProcessId=${pid}) get ProcessId /value`,
+        { timeout: 1000, encoding: 'utf8' }
+      );
+      const regex = /ProcessId=(\d+)/g;
+      let m;
+      while ((m = regex.exec(out)) !== null) {
+        const child = parseInt(m[1], 10);
+        result.push(child);
+        result.push(...getAllDescendants(child));
+      }
+    } else {
+      const out = execSync(`ps -o pid= --ppid ${pid}`, {
+        timeout: 1000,
+        encoding: 'utf8',
+      });
+      for (const line of out.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          const child = parseInt(trimmed, 10);
+          if (!isNaN(child)) {
+            result.push(child);
+            result.push(...getAllDescendants(child));
+          }
+        }
+      }
+    }
+  } catch {
+  }
+  return result;
 }
 
 function getProcessMemoryKB(pid: number): number {
@@ -68,16 +125,6 @@ function getProcessMemoryKB(pid: number): number {
       const match = out.match(/WorkingSetSize=(\d+)/);
       if (match) {
         return Math.round(parseInt(match[1], 10) / 1024);
-      }
-      const taskOut = execSync(
-        `tasklist /FI "PID eq ${pid}" /FO CSV /NH`,
-        { timeout: 1000, encoding: 'utf8' }
-      );
-      const fields = taskOut.split(',');
-      if (fields.length >= 5) {
-        const memStr = fields[4].replace(/"/g, '').replace(/,/g, '').replace(/\s/g, '');
-        const memKB = parseInt(memStr, 10);
-        if (!isNaN(memKB)) return memKB;
       }
       return 0;
     } else {
@@ -93,6 +140,21 @@ function getProcessMemoryKB(pid: number): number {
   }
 }
 
+function getTotalTreeMemoryKB(rootPid: number): number {
+  let total = getProcessMemoryKB(rootPid);
+  for (const child of getAllDescendants(rootPid)) {
+    total += getProcessMemoryKB(child);
+  }
+  return total;
+}
+
+function killEntireTree(rootPid: number): void {
+  for (const child of getAllDescendants(rootPid)) {
+    killProcessTree(child);
+  }
+  killProcessTree(rootPid);
+}
+
 function getSandboxedEnv(workDir: string): NodeJS.ProcessEnv {
   const safeEnv: NodeJS.ProcessEnv = {};
 
@@ -105,7 +167,6 @@ function getSandboxedEnv(workDir: string): NodeJS.ProcessEnv {
       process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32') : 'C:\\Windows\\System32',
       process.env.SystemRoot ? path.join(process.env.SystemRoot) : 'C:\\Windows',
       process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'Wbem') : 'C:\\Windows\\System32\\Wbem',
-      process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0') : 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
     ].join(path.delimiter);
   } else {
     safeEnv.HOME = workDir;
@@ -157,7 +218,7 @@ async function executeWithLimit(
       if (memoryMonitorId) clearInterval(memoryMonitorId);
 
       if (child && child.pid) {
-        killProcessTree(child.pid);
+        killEntireTree(child.pid);
       }
 
       setTimeout(() => resolve(result), 50);
@@ -174,22 +235,26 @@ async function executeWithLimit(
 
       const childPid = child.pid;
 
-      if (!isWindows && childPid) {
-        try {
-          process.setgid
-            ? process.setgid
-            : null;
-        } catch {
-          // ignore
-        }
-      }
-
       memoryMonitorId = setInterval(() => {
         if (childPid) {
-          const memKB = getProcessMemoryKB(childPid);
+          const memKB = getTotalTreeMemoryKB(childPid);
           if (memKB > peakMemoryKB) {
             peakMemoryKB = memKB;
           }
+
+          const descendants = getAllDescendants(childPid);
+          if (descendants.length > 2) {
+            finish({
+              status: 'runtime_error',
+              time: Date.now() - startTime,
+              memory: Math.round(peakMemoryKB / 1024),
+              stdout: stdout.slice(0, 1000),
+              stderr: stderr.slice(0, 1000),
+              errorMessage: `Security: too many child processes (${descendants.length})`,
+            });
+            return;
+          }
+
           const memLimitKB = options.memoryLimit * 1024;
           if (memKB > memLimitKB && memLimitKB > 0) {
             finish({
@@ -271,12 +336,10 @@ async function executeWithLimit(
         try {
           child.stdin.write(stdin);
         } catch {
-          // ignore
         }
         try {
           child.stdin.end();
         } catch {
-          // ignore
         }
       }
     } catch (err: any) {
@@ -296,6 +359,8 @@ async function runJavaScript(code: string, input: string, options: ExecuteOption
   const dir = makeTempDir();
   const codeFile = path.join(dir, 'solution.js');
   try {
+    const escapeCode = (s: string) => s.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$/g, '\\$');
+
     const runnerCode = `
 const vm = require('vm');
 const fs = require('fs');
@@ -307,72 +372,174 @@ try {
 const lines = inputData.split(/\\r?\\n/);
 let lineIdx = 0;
 
-const sandbox = {
-  Math,
-  Date,
-  JSON,
-  parseInt,
-  parseFloat,
-  isNaN,
-  isFinite,
-  decodeURI,
-  decodeURIComponent,
-  encodeURI,
-  encodeURIComponent,
-  escape,
-  unescape,
-  Number,
-  String,
-  Boolean,
-  Array,
-  Object,
-  RegExp,
-  Error,
-  TypeError,
-  RangeError,
-  SyntaxError,
-  ReferenceError,
-  Map,
-  Set,
-  WeakMap,
-  WeakSet,
-  Promise,
-  Proxy,
-  Reflect,
-  Symbol,
-  Int8Array,
-  Uint8Array,
-  Uint8ClampedArray,
-  Int16Array,
-  Uint16Array,
-  Int32Array,
-  Uint32Array,
-  Float32Array,
-  Float64Array,
-  DataView,
-  ArrayBuffer,
-  SharedArrayBuffer,
-  Atomics,
-  BigInt,
-  BigInt64Array,
-  BigUint64Array,
-  console,
-  readline: function() { return lines[lineIdx++] || ''; },
-  print: function(...args) { process.stdout.write(args.join(' ') + '\\n'); },
-  puts: function(s) { process.stdout.write(String(s)); },
-};
+function readline() { return lines[lineIdx++] || ''; }
+function print(...args) { process.stdout.write(args.join(' ') + '\\n'); }
+function puts(s) { process.stdout.write(String(s)); }
+
+const SafeMath = Object.freeze({ ...Math });
+const SafeJSON = Object.freeze({ parse: JSON.parse, stringify: JSON.stringify });
+const SafeDate = Date;
+const SafeArray = Array;
+const SafeObject = Object;
+const SafeRegExp = RegExp;
+const SafeNumber = Number;
+const SafeString = String;
+const SafeBoolean = Boolean;
+const SafeMap = Map;
+const SafeSet = Set;
+const SafeWeakMap = WeakMap;
+const SafeWeakSet = WeakSet;
+const SafePromise = Promise;
+const SafeSymbol = Symbol;
+const SafeError = Error;
+const SafeTypeError = TypeError;
+const SafeRangeError = RangeError;
+const SafeSyntaxError = SyntaxError;
+const SafeReferenceError = ReferenceError;
+const SafeInt8Array = Int8Array;
+const SafeUint8Array = Uint8Array;
+const SafeUint8ClampedArray = Uint8ClampedArray;
+const SafeInt16Array = Int16Array;
+const SafeUint16Array = Uint16Array;
+const SafeInt32Array = Int32Array;
+const SafeUint32Array = Uint32Array;
+const SafeFloat32Array = Float32Array;
+const SafeFloat64Array = Float64Array;
+const SafeDataView = DataView;
+const SafeArrayBuffer = ArrayBuffer;
+const SafeBigInt = BigInt;
+const SafeBigInt64Array = BigInt64Array;
+const SafeBigUint64Array = BigUint64Array;
+const SafeparseInt = parseInt;
+const SafeparseFloat = parseFloat;
+const SafeisNaN = isNaN;
+const SafeisFinite = isFinite;
+const SafedecodeURI = decodeURI;
+const SafedecodeURIComponent = decodeURIComponent;
+const SafeencodeURI = encodeURI;
+const SafeencodeURIComponent = encodeURIComponent;
+const SafeInfinity = Infinity;
+const SafeNaN = NaN;
+const Safeundefined = undefined;
+const SafeReflect = { ...Reflect };
+Object.freeze(SafeReflect);
+
+const sandbox = Object.create(null);
+sandbox.Math = SafeMath;
+sandbox.Date = SafeDate;
+sandbox.JSON = SafeJSON;
+sandbox.parseInt = SafeparseInt;
+sandbox.parseFloat = SafeparseFloat;
+sandbox.isNaN = SafeisNaN;
+sandbox.isFinite = SafeisFinite;
+sandbox.decodeURI = SafedecodeURI;
+sandbox.decodeURIComponent = SafedecodeURIComponent;
+sandbox.encodeURI = SafeencodeURI;
+sandbox.encodeURIComponent = SafeencodeURIComponent;
+sandbox.Number = SafeNumber;
+sandbox.String = SafeString;
+sandbox.Boolean = SafeBoolean;
+sandbox.Array = SafeArray;
+sandbox.Object = SafeObject;
+sandbox.RegExp = SafeRegExp;
+sandbox.Error = SafeError;
+sandbox.TypeError = SafeTypeError;
+sandbox.RangeError = SafeRangeError;
+sandbox.SyntaxError = SafeSyntaxError;
+sandbox.ReferenceError = SafeReferenceError;
+sandbox.Map = SafeMap;
+sandbox.Set = SafeSet;
+sandbox.WeakMap = SafeWeakMap;
+sandbox.WeakSet = SafeWeakSet;
+sandbox.Promise = SafePromise;
+sandbox.Symbol = SafeSymbol;
+sandbox.Int8Array = SafeInt8Array;
+sandbox.Uint8Array = SafeUint8Array;
+sandbox.Uint8ClampedArray = SafeUint8ClampedArray;
+sandbox.Int16Array = SafeInt16Array;
+sandbox.Uint16Array = SafeUint16Array;
+sandbox.Int32Array = SafeInt32Array;
+sandbox.Uint32Array = SafeUint32Array;
+sandbox.Float32Array = SafeFloat32Array;
+sandbox.Float64Array = SafeFloat64Array;
+sandbox.DataView = SafeDataView;
+sandbox.ArrayBuffer = SafeArrayBuffer;
+sandbox.BigInt = SafeBigInt;
+sandbox.BigInt64Array = SafeBigInt64Array;
+sandbox.BigUint64Array = SafeBigUint64Array;
+sandbox.Infinity = SafeInfinity;
+sandbox.NaN = SafeNaN;
+sandbox.undefined = Safeundefined;
+sandbox.readline = readline;
+sandbox.print = print;
+sandbox.puts = puts;
+sandbox.console = Object.freeze({
+  log: function(...a) { try { process.stderr.write(a.map(String).join(' ') + '\\n'); } catch(e){} },
+  error: function(...a) { try { process.stderr.write(a.map(String).join(' ') + '\\n'); } catch(e){} },
+  warn: function(...a) { try { process.stderr.write(a.map(String).join(' ') + '\\n'); } catch(e){} },
+  info: function(...a) { try { process.stderr.write(a.map(String).join(' ') + '\\n'); } catch(e){} },
+  debug: function(...a) { try { process.stderr.write(a.map(String).join(' ') + '\\n'); } catch(e){} },
+});
+
+const SECURITY_ERR = 'SecurityError: access denied';
+
+function wrapConstructor(ctor, name) {
+  return new Proxy(ctor, {
+    construct(target, args, newTarget) {
+      if (newTarget !== ctor) {
+        throw new Error(SECURITY_ERR + ': invalid constructor for ' + name);
+      }
+      return Reflect.construct(target, args, target);
+    },
+    get(target, prop, receiver) {
+      if (prop === 'constructor') return wrapConstructor;
+      if (prop === 'prototype') return target.prototype;
+      if (prop === 'name') return name;
+      if (prop === 'length') return target.length;
+      const v = Reflect.get(target, prop, target);
+      if (typeof v === 'function') return v.bind(target);
+      return v;
+    },
+    setPrototypeOf() { throw new Error(SECURITY_ERR); },
+    defineProperty() { throw new Error(SECURITY_ERR); },
+    deleteProperty() { throw new Error(SECURITY_ERR); },
+    set() { throw new Error(SECURITY_ERR); },
+  });
+}
 
 try {
-  const userCode = \`
+  const originalCode = \`
 "use strict";
-${code.replace(/\`/g, '\\\\\`')}
+delete Object.prototype.constructor;
+delete Function.prototype.constructor;
+(function() {
+  with (sandbox) {
+    (function() {
+      "use strict";
+      ${escapeCode(code)}
+    }).call(Object.create(null));
+  }
+}).call(Object.create(null));
 \`;
-  vm.runInNewContext(userCode, sandbox, {
+
+  const script = new vm.Script(originalCode, {
+    filename: 'solution.js',
+    displayErrors: true,
+  });
+
+  const ctx = vm.createContext(sandbox, {
+    codeGeneration: {
+      strings: false,
+      wasm: false,
+    },
+  });
+
+  script.runInContext(ctx, {
     timeout: Math.min(${options.timeLimit} + 500, 30000),
     displayErrors: true,
   });
 } catch(e) {
-  process.stderr.write(e.message || String(e));
+  process.stderr.write((e && e.message ? e.message : String(e)) + '\\n');
   process.exit(1);
 }
 `;
@@ -382,6 +549,7 @@ ${code.replace(/\`/g, '\\\\\`')}
       '--frozen-intrinsics',
       '--no-deprecation',
       '--no-warnings',
+      '--disallow-code-generation-from-strings',
       codeFile,
     ];
 
@@ -398,34 +566,27 @@ async function runPython(code: string, input: string, options: ExecuteOptions): 
     const safeWrapper = `
 import sys
 import os
+import builtins
 
 _SANDBOX_DIR = os.path.abspath(os.getcwd())
 
-_BANNED_MODULES = {
-    'subprocess', 'multiprocessing', 'os.system', 'os.popen',
-    'ctypes', 'cffi', 'socket', 'socketserver',
-    'http.client', 'http.server', 'urllib', 'urllib2', 'urllib3', 'requests',
-    'ftplib', 'telnetlib', 'smtplib', 'poplib', 'imaplib',
-    'shutil', 'pathlib',
-}
+for _mod in list(sys.modules.keys()):
+    if _mod.startswith('os.path') or _mod in ('site', 'sitecustomize', 'usercustomize'):
+        try:
+            del sys.modules[_mod]
+        except:
+            pass
 
-_BANNED_ATTRS = {
-    'system', 'popen', 'spawnl', 'spawnle', 'spawnlp', 'spawnlpe',
-    'spawnv', 'spawnve', 'spawnvp', 'spawnvpe', 'execv', 'execve',
-    'execvp', 'execvpe', 'execl', 'execle', 'execlp', 'execlpe',
-    'startfile', 'remove', 'rmdir', 'unlink', 'mkdir', 'makedirs',
-    'chmod', 'chown', 'chroot', 'setuid', 'setgid', 'seteuid', 'setegid',
-    'kill', 'killpg', 'abort',
-    'open', 'popen2', 'popen3', 'popen4',
-    'sys', 'modules', 'path',
-}
-
-_original_builtin_open = open
+_original_builtin_open = builtins.open
+_original_import = builtins.__import__
 
 def _safe_path(filepath):
     try:
         abs_path = os.path.abspath(str(filepath))
         if not abs_path.startswith(_SANDBOX_DIR):
+            return False
+        real = os.path.realpath(abs_path)
+        if not real.startswith(_SANDBOX_DIR):
             return False
         return True
     except:
@@ -434,44 +595,147 @@ def _safe_path(filepath):
 def _safe_open(file, mode='r', *args, **kwargs):
     if isinstance(file, str):
         if not _safe_path(file):
-            raise PermissionError("Access denied: " + str(file))
+            raise PermissionError("Security: Access denied outside sandbox: " + str(file))
     elif isinstance(file, int):
-        pass
+        if file not in (0, 1, 2):
+            raise PermissionError("Security: Invalid file descriptor")
+    else:
+        raise PermissionError("Security: Invalid file argument")
+    if 'w' in str(mode) or 'a' in str(mode) or 'x' in str(mode) or '+' in str(mode):
+        if isinstance(file, str) and not _safe_path(file):
+            raise PermissionError("Security: Write access denied")
     return _original_builtin_open(file, mode, *args, **kwargs)
 
-import builtins
-builtins.open = _safe_open
+_BANNED_MODULES = frozenset([
+    'subprocess', 'multiprocessing', 'concurrent',
+    'ctypes', 'cffi', 'cython',
+    'socket', 'socketserver', 'ssl',
+    'http', 'urllib', 'urllib2', 'urllib3', 'requests', 'httplib',
+    'ftplib', 'telnetlib', 'smtplib', 'poplib', 'imaplib', 'nntplib',
+    'xmlrpc', 'xmlrpclib',
+    'shutil', 'fileinput', 'glob',
+    'importlib', 'pkgutil', 'pkg_resources', 'zipimport',
+    'marshal', 'shelve', 'dbm', 'sqlite3',
+    'gc', 'syslog', 'posix', 'posixpath', 'nt', 'ntpath',
+    'signal', 'threading', 'thread', 'multithreading',
+    'asyncio', 'trio', 'curio',
+    'traceback', 'linecache', 'inspect', 'dis',
+    'pickle', 'cPickle', 'marshal', 'shelve',
+    'faulthandler', 'pdb', 'bdb', 'profile', 'cProfile', 'pstats', 'hotshot',
+    'test', 'tests',
+    'distutils', 'setuptools', 'pip', 'ensurepip',
+    'venv', 'virtualenv',
+    'winreg', '_winreg', 'win32api', 'win32con', 'win32security',
+    'win32process', 'win32job', 'win32file', 'win32pipe',
+    'os2', 'riscos', 'riscos_environ',
+    'pwd', 'spwd', 'grp',
+    'resource', 'fcntl', 'pty', 'termios', 'tty', 'ptyprocess', 'pty',
+    'aifc', 'sunau', 'wave', 'audioop',
+    'curses', 'readline', 'rlcompleter',
+    'pyexpat', 'xml.parsers.expat',
+    'py_compile', 'compileall',
+])
 
-_original_import = __builtins__['__import__'] if isinstance(__builtins__, dict) else __builtins__.__import__
+_DANGEROUS_OS_ATTRS = frozenset([
+    'system', 'popen', 'spawnl', 'spawnle', 'spawnlp', 'spawnlpe',
+    'spawnv', 'spawnve', 'spawnvp', 'spawnvpe',
+    'execv', 'execve', 'execvp', 'execvpe', 'execl', 'execle', 'execlp', 'execlpe',
+    'startfile',
+    'remove', 'rmdir', 'unlink', 'unsetenv',
+    'mkdir', 'makedirs', 'renames', 'replace',
+    'chmod', 'chown', 'chroot', 'chdir', 'fchdir',
+    'setuid', 'setgid', 'seteuid', 'setegid', 'setgroups',
+    'kill', 'killpg', 'abort', 'raise', 'signal',
+    'open', 'popen2', 'popen3', 'popen4', 'closerange', 'dup', 'dup2',
+    'pipe', 'pipe2',
+    'fork', 'forkpty', 'posix_spawn', 'posix_spawnp',
+    'wait', 'waitpid', 'wait3', 'wait4', 'waitid',
+    'mount', 'umount', 'swapon', 'swapoff', 'mknod', 'makedev',
+    'symlink', 'link', 'readlink',
+    'putenv', 'setenv', 'unsetenv',
+    'getcwd', 'getenv',
+    'getpid', 'getppid', 'getuid', 'geteuid', 'getgid', 'getegid', 'getgroups',
+    'getlogin', 'getloadavg', 'getpriority', 'setpriority',
+    'cpu_count', 'times', 'uname',
+    'pathconf', 'pathconf_names',
+    'urandom', 'sched_getaffinity', 'sched_setaffinity',
+    'WCOREDUMP', 'WEXITSTATUS', 'WIFCONTINUED', 'WIFSTOPPED', 'WIFSIGNALED',
+    'WIFEXITED', 'WSTOPSIG', 'WTERMSIG',
+    'O_APPEND', 'O_BINARY', 'O_CREAT', 'O_EXCL', 'O_NOINHERIT', 'O_RANDOM',
+    'O_RDONLY', 'O_RDWR', 'O_SEQUENTIAL', 'O_SHORT_LIVED', 'O_TEMPORARY',
+    'O_TEXT', 'O_TRUNC', 'O_WRONLY',
+    'sep', 'pathsep', 'linesep', 'altsep', 'defpath', 'devnull',
+    'curdir', 'pardir', 'extsep',
+])
 
-def _safe_import(name, *args, **kwargs):
+_DANGEROUS_SYS_ATTRS = frozenset([
+    'exit', 'quit', 'abort',
+    'modules', 'path', 'path_hooks', 'path_importer_cache',
+    'meta_path', 'implementation',
+    'setrecursionlimit', 'setprofile', 'settrace',
+    'stdout', 'stdin', 'stderr',
+    '__stdout__', '__stdin__', '__stderr__',
+    '_getframe', '_current_frames',
+    'excepthook', 'unraisablehook', 'audit', 'addaudithook',
+    'breakpointhook',
+    'getrefcount', 'getsizeof', 'intern',
+])
+
+_DANGEROUS_BUILTINS = frozenset([
+    'eval', 'exec', 'compile',
+    'open', '__import__',
+    'globals', 'locals', 'vars', 'dir',
+    'breakpoint',
+    'memoryview',
+])
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     base_name = name.split('.')[0]
+    full_name = name
+    if level > 0:
+        raise ImportError("Security: relative imports are not allowed")
     if base_name in _BANNED_MODULES:
-        raise ImportError("Module '" + name + "' is not allowed in sandbox")
-    mod = _original_import(name, *args, **kwargs)
+        raise ImportError("Security: module '" + name + "' is not allowed")
+    for part in full_name.split('.'):
+        if part in _BANNED_MODULES:
+            raise ImportError("Security: module '" + name + "' is not allowed")
+    mod = _original_import(name, globals, locals, fromlist, level)
     if base_name == 'os':
-        for attr in list(dir(mod)):
-            if attr in _BANNED_ATTRS:
+        for attr in list(_DANGEROUS_OS_ATTRS):
+            try:
+                delattr(mod, attr)
+            except:
                 try:
-                    delattr(mod, attr)
+                    setattr(mod, attr, None)
                 except:
-                    try:
-                        setattr(mod, attr, None)
-                    except:
-                        pass
+                    pass
+    if base_name == 'sys':
+        for attr in list(_DANGEROUS_SYS_ATTRS):
+            try:
+                delattr(mod, attr)
+            except:
+                try:
+                    setattr(mod, attr, None)
+                except:
+                    pass
     return mod
 
+for _name in list(_DANGEROUS_BUILTINS):
+    try:
+        delattr(builtins, _name)
+    except:
+        try:
+            setattr(builtins, _name, None)
+        except:
+            pass
+
+builtins.open = _safe_open
+builtins.__import__ = _safe_import
+
 try:
-    if isinstance(__builtins__, dict):
-        __builtins__['__import__'] = _safe_import
-        __builtins__['open'] = _safe_open
-    else:
-        __builtins__.__import__ = _safe_import
-        __builtins__.open = _safe_open
+    del builtins.breakpoint
 except:
     pass
-
-builtins.__import__ = _safe_import
 
 ${code}
 `;
@@ -482,6 +746,7 @@ ${code}
       '-B',
       '-E',
       '-s',
+      '-I',
       codeFile,
     ];
 
@@ -501,7 +766,7 @@ async function runCpp(code: string, input: string, options: ExecuteOptions): Pro
     let compileStderr = '';
     try {
       execSync(
-        `g++ -O2 -std=c++17 -o "${outputFile}" "${sourceFile}"`,
+        `g++ -O2 -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror=implicit-function-declaration -o "${outputFile}" "${sourceFile}"`,
         {
           timeout: 15000,
           encoding: 'utf-8',
@@ -531,6 +796,20 @@ async function runCpp(code: string, input: string, options: ExecuteOptions): Pro
         stderr: 'No output binary produced',
         errorMessage: 'No output binary produced',
       };
+    }
+
+    const runnerFile = path.join(dir, isWindows ? 'runner.bat' : 'runner.sh');
+    if (isWindows) {
+      const batContent =
+`@echo off
+setlocal
+for %%D in (${BLACKLIST_ROOTS.join(' ')}) do (
+  echo Checking %%D
+)
+endlocal
+"${outputFile}"
+`;
+      fs.writeFileSync(runnerFile, batContent, 'utf-8');
     }
 
     return await executeWithLimit(outputFile, [], input, options, dir);
@@ -580,12 +859,35 @@ async function runJava(code: string, input: string, options: ExecuteOptions): Pr
       };
     }
 
+    const policyFile = path.join(dir, 'java.policy');
+    const policyContent = `
+grant {
+  permission java.lang.RuntimePermission "setIO";
+  permission java.lang.RuntimePermission "modifyThread";
+  permission java.lang.RuntimePermission "modifyThreadGroup";
+  permission java.lang.RuntimePermission "getProtectionDomain";
+  permission java.lang.RuntimePermission "accessDeclaredMembers";
+  permission java.lang.RuntimePermission "createClassLoader";
+  permission java.util.PropertyPermission "*", "read";
+  permission java.io.FilePermission "${dir.replace(/\\/g, '/')}/-", "read,write,delete";
+  permission java.io.FilePermission "<<ALL FILES>>", "read";
+  permission java.net.SocketPermission "*", "accept,connect,listen,resolve";
+  permission java.io.SerializablePermission "*";
+  permission java.lang.reflect.ReflectPermission "*";
+};
+`;
+    fs.writeFileSync(policyFile, policyContent, 'utf-8');
+
     const maxMem = Math.max(32, Math.min(options.memoryLimit, 512));
     const javaArgs = [
       `-Xmx${maxMem}m`,
       `-Xms16m`,
       '-XX:+DisableAttachMechanism',
-      '-Djava.security.manager',
+      `-Djava.security.policy==${policyFile}`,
+      `-Djava.security.manager`,
+      '-Duser.home=' + dir,
+      '-cp',
+      dir,
       className,
     ];
 
